@@ -19,6 +19,22 @@ from settings_commands import run_command
 LABELS = ('Reduce motion', 'Prefer non-blinking cursor')
 SCRIPT = Path(__file__).with_name('accessibility.applescript')
 DISPLAY_PANE = 'x-apple.systempreferences:com.apple.preference.universalaccess?Seeing_Display'
+# macOS Tahoe (26) moved both switches to Accessibility > Motion (same labels).
+MOTION_PANE = 'x-apple.systempreferences:com.apple.preference.universalaccess?Motion'
+
+
+def macos_major(version=None):
+    """15 for Sequoia, 26 for Tahoe; 0 if unknown."""
+    import platform
+    try:
+        return int((version if version is not None else platform.mac_ver()[0]).split('.')[0])
+    except ValueError:
+        return 0
+
+
+def switches_pane(major=None):
+    """The System Settings page holding Reduce motion and Prefer non-blinking cursor."""
+    return MOTION_PANE if (macos_major() if major is None else major) >= 26 else DISPLAY_PANE
 LIBACCESSIBILITY = '/usr/lib/libAccessibility.dylib'
 
 
@@ -103,9 +119,16 @@ class AccessibilityUI:
 
     @staticmethod
     def _open():
-        opened = run_command(['open', DISPLAY_PANE])
+        opened = run_command(['open', switches_pane()])
         if opened.returncode:
-            raise RuntimeError(opened.stderr.strip() or 'Could not open Display settings')
+            raise RuntimeError(opened.stderr.strip() or 'Could not open Accessibility settings')
+
+    @staticmethod
+    def _bring_forward():
+        # Seen on Tahoe 26.7: when System Settings' window is in another Space
+        # (e.g. behind a full-screen app), System Events reports no windows,
+        # so the switch cannot be found. Bringing it forward fixes that.
+        run_command(['open', '-a', 'System Settings'])
 
     def read(self, label):
         return self._call('read', label)
@@ -127,6 +150,8 @@ class AccessibilityUI:
                     f'{label}: osascript exit {result.returncode}'
                 if attempt == 0 and 'Could not find' in problem:
                     # System Settings is on another page (or closed): navigate again.
+                    if 'no window open' in problem:
+                        self._bring_forward()
                     self._open()
                     time.sleep(1.0)
                     continue

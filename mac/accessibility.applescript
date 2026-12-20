@@ -96,7 +96,7 @@ on run argv
             if ((current date) - startedAt) > 6 then exit repeat
             delay 0.25
         end repeat
-        if theToggle is missing value then error "Could not find " & wantedLabel & " in Accessibility > Display (" & lastSeen & "). Check Terminal Accessibility and Automation permissions, or open that page manually." & lastProblem
+        if theToggle is missing value then error "Could not find " & wantedLabel & " in System Settings > Accessibility (" & lastSeen & "). Check Terminal Accessibility and Automation permissions, or open that page manually." & lastProblem
         set currentValue to my switchValue(theToggle)
         if operation is "read" then return currentValue
         if operation is not "set" or (count argv) is not 4 then error "Invalid operation"

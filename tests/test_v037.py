@@ -126,7 +126,8 @@ class CalculatorVersionTests(unittest.TestCase):
         return out.getvalue()
 
     def test_v036_calculator_needs_no_resend(self):
-        self.assertEqual(mb.BRIDGE_VERSION, '0.3.7')
+        # v0.3.8's bridge still runs MAC84 v0.3.6 without a WARNING (see test_v038).
+        self.assertIn(mb.BRIDGE_VERSION, ('0.3.7', '0.3.8'))
         out = self.greet('@M84|5|0.3.6')
         self.assertIn('MAC84 v0.3.6', out)
         self.assertNotIn('WARNING', out)

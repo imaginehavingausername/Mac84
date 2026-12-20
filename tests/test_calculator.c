@@ -100,7 +100,8 @@ int main(void) {
         size_t before_keys = sent_count;
         const char *expect =
             "B|RETURN\nB|ESC\nS|R\nB|CUT\nB|COPY\nB|PASTE\nB|ALL\n"
-            "B|UNDO\nB|REDO\nG|D|160|120\nM|164|120\nG|U|164|120\nC|L|164|120\n";
+            /* v0.3.8: a tap at 960x720 moves the fine step, 2 (was 4) */
+            "B|UNDO\nB|REDO\nG|D|160|120\nM|162|120\nG|U|162|120\nC|L|162|120\n";
         key(6, kb_Enter, false);
         key(6, kb_Clear, true);
         key(6, kb_Clear, false);
@@ -230,6 +231,92 @@ int main(void) {
     assert(!send_line("test\n"));
     /* The first reason is kept; later consequences do not overwrite it. */
     assert(strstr(fail_reason, "disconnect"));
+    link_lost = false; link_device = NULL; fail_reason[0] = 0;
+    sent_count = 0;
+
+    /* v0.3.8: the greeting asks for six levels; only a "|Z6|<level>" reply
+       switches to them. Older replies and the port-open READY change nothing. */
+    assert(!strcmp(GREETING, "@M84|5|0.3.8|Z6\n"));
+    zoom_level = 1; zoom_max = 4; six_levels = false;
+    note_ready("@M84READY");
+    note_ready("@M84READY|5");
+    note_ready("@M84READY|5|Z6|9");
+    note_ready("@M84READY|5|Z6|0x");
+    note_ready("@M84READY|5|W19|G0-");
+    assert(zoom_level == 1 && zoom_max == 4 && !six_levels);
+    note_ready("@M84READY|5|Z6|0");
+    assert(zoom_level == 0 && zoom_max == 5 && six_levels);
+    {
+        /* Six levels: + stops at level 5 (the calculator still sends each
+           press; the Mac clamps the same way). */
+        int n;
+        typing = false;
+        for (n = 0; n < 7; ++n) key(6, kb_Add, false);
+        assert(zoom_level == 5);
+        for (n = 0; n < 7; ++n) key(6, kb_Sub, false);
+        assert(zoom_level == 0);
+    }
+    {
+        /* A tap moves one fine step: 1 pixel on the whole screen. */
+        size_t before = sent_count;
+        cursor_x = 160; cursor_y = 120;
+        event_speed = 1;
+        key(7, kb_Right, false);
+        assert(cursor_x == 161 && cursor_y == 120);
+        assert(!memcmp(sent + before, "M|161|120\n", 10));
+        /* Fully accelerated at the closest level: 4 x 16, capped at 40. */
+        zoom_level = 5; event_speed = 16;
+        key(7, kb_Down, false);
+        assert(cursor_y == 160);
+        event_speed = 1; zoom_level = 0;
+        /* Pan (2ND + arrow) is not accelerated. */
+        before = sent_count;
+        event_speed = 16;
+        key(7, kb_Left, true);
+        assert(!memcmp(sent + before, "P|-60|0\n", 8));
+        event_speed = 1;
+    }
+    {
+        /* Holding an arrow: the press moves 1, repeats start after 0.25 s and
+           grow (accel[]), releasing starts over. Real scan_controls() and
+           process_controls(); the clock is nudged so no waiting is needed. */
+        static const uint8_t expect[] = {1, 1, 1, 2, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 16, 16};
+        unsigned n;
+        queue_head = queue_tail = 0;
+        memset(prev_keys, 0, sizeof(prev_keys));
+        memset(kb_Data, 0, sizeof(kb_Data));
+        kb_Data[7] = kb_Right;
+        last_scan = clock() - CLOCKS_PER_SEC;
+        scan_controls();                         /* the press itself */
+        assert(next_repeat > clock());           /* first repeat is delayed */
+        for (n = 1; n < sizeof(expect); ++n) {
+            last_scan = clock() - CLOCKS_PER_SEC;
+            next_repeat = 0;                      /* a repeat is due */
+            scan_controls();
+        }
+        assert((uint8_t)(queue_tail - queue_head) == sizeof(expect));
+        for (n = 0; n < sizeof(expect); ++n)
+            assert(key_queue[(queue_head + n) % KEY_QUEUE].speed == expect[n]);
+        cursor_x = 0; cursor_y = 120; zoom_level = 0;
+        process_controls();
+        assert(queue_head == queue_tail);
+        {
+            unsigned total = 0;
+            for (n = 0; n < sizeof(expect); ++n) total += expect[n];
+            assert(cursor_x == (int)total);       /* 1 px per step at level 0 */
+        }
+        kb_Data[7] = 0;                           /* release */
+        last_scan = clock() - CLOCKS_PER_SEC;
+        scan_controls();
+        assert(arrow_repeats == 0);
+        kb_Data[7] = kb_Up;                       /* a new press is slow again */
+        last_scan = clock() - CLOCKS_PER_SEC;
+        scan_controls();
+        assert(key_queue[queue_head].speed == 1);
+        queue_head = queue_tail = 0;
+        memset(kb_Data, 0, sizeof(kb_Data));
+        memset(prev_keys, 0, sizeof(prev_keys));
+    }
     puts("Calculator editor, tile overlay, emergency exit: PASS");
     return 0;
 }

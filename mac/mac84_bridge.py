@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Mac84 v0.3.7 desktop mirroring USB bridge.
+"""Mac84 v0.3.8 desktop mirroring USB bridge.
 
 Local USB only. Captures the main macOS display, crops/resizes to 320x240,
 converts to RGB332 (256 colors), and sends only changed 16x16 tiles.
 The calculator requests each update and ACKs each group of four tiles.
 This is a protocol change from v0.2: update both calculator and Mac bridge.
+v0.3.8: six zoom levels (adds 1680x1260), starting at the whole screen, for
+MAC84 v0.3.8+ (greeting "|Z6"); older calculator programs keep the v0.3.7 five.
 """
 from __future__ import annotations
 
@@ -30,12 +32,20 @@ TILE = 16
 COLS, ROWS = WIDTH // TILE, HEIGHT // TILE
 MAX_PATCHES = 36
 ACK_GROUP = 4   # Acknowledge every four completed tiles (both ends must match)
-ZOOM_MODES = (None, (960, 720), (640, 480), (480, 360), (320, 240))
-ZOOM_DEFAULT = 1  # screenshot 02_960x720, as requested
-BRIDGE_VERSION = '0.3.7'
-# Calculator programs this bridge fully supports. v0.3.7 changed only the Mac
-# side, so MAC84 v0.3.6 on the calculator stays current.
-COMPATIBLE_CALCULATORS = ('0.3.6', '0.3.7')
+# v0.3.7 levels, kept for calculator programs older than v0.3.8.
+ZOOM_MODES_FIVE = (None, (960, 720), (640, 480), (480, 360), (320, 240))
+# v0.3.8: MAC84 v0.3.8+ adds "|Z6" to its greeting and gets 1680x1260 between
+# the whole screen and 960x720, starting at the whole screen. The reply
+# "@M84READY|5|Z6|<level>" tells the calculator the level it starts at.
+ZOOM_MODES_SIX = (None, (1680, 1260), (960, 720), (640, 480), (480, 360), (320, 240))
+SIX_LEVEL_START = 0  # whole screen
+ZOOM_MODES = ZOOM_MODES_FIVE   # until a v0.3.8 greeting (see use_zoom_levels)
+ZOOM_DEFAULT = 1  # 960x720 in the five levels, as in v0.3.7
+BRIDGE_VERSION = '0.3.8'
+# Calculator programs this bridge works with. MAC84 v0.3.6/v0.3.7 work fully
+# but without mouse acceleration or the sixth zoom level (see parse_request).
+COMPATIBLE_CALCULATORS = ('0.3.6', '0.3.7', '0.3.8')
+CURRENT_CALCULATOR = '0.3.8'
 
 
 class CalculatorQuit(Exception):
@@ -685,6 +695,20 @@ class ViewSession:
         return self.current_geometry.point_from_view(view_x, view_y)
 
 
+def use_zoom_levels(session: ViewSession, six: bool) -> None:
+    """v0.3.8: switch between the five v0.3.7 levels and the six for MAC84
+    v0.3.8+, keeping the current view where it exists in both (1680x1260 maps
+    to 960x720). One calculator per bridge, so the levels are module-wide,
+    like everything that reads ZOOM_MODES."""
+    global ZOOM_MODES
+    modes = ZOOM_MODES_SIX if six else ZOOM_MODES_FIVE
+    if modes == ZOOM_MODES:
+        return
+    current = ZOOM_MODES[session.zoom]
+    ZOOM_MODES = modes
+    session.zoom = modes.index(current) if current in modes else modes.index((960, 720))
+
+
 def write_paced(wire, payload: bytes, pace: float):
     for i in range(0, len(payload), 48):
         wire.write(payload[i:i + 48])
@@ -778,8 +802,15 @@ def parse_request(wire, session: ViewSession, input_dev: MacInput,
         # |5 = v0.3.4+ calculator: understands packed 'Q' tiles. Older greetings
         # keep the original raw/RLE tiles, so mixed versions still work.
         session.packed_tiles = message.startswith('@M84|5')
-        reply = b'@M84READY|5\n' if session.packed_tiles else (
-            b'@M84READY|4\n' if message == '@M84|4' else b'@M84READY\n')
+        # v0.3.8: "|Z6" = six zoom levels; start at the whole screen and say so.
+        six = session.packed_tiles and 'Z6' in fields[3:]
+        use_zoom_levels(session, six)
+        if six:
+            session.zoom = SIX_LEVEL_START
+            reply = f'@M84READY|5|Z6|{session.zoom}\n'.encode('ascii')
+        else:
+            reply = b'@M84READY|5\n' if session.packed_tiles else (
+                b'@M84READY|4\n' if message == '@M84|4' else b'@M84READY\n')
         wire.write(reply)
         wire.flush()
         version = fields[2] if len(fields) > 2 else None  # v0.3.6+ sends it
@@ -789,7 +820,13 @@ def parse_request(wire, session: ViewSession, input_dev: MacInput,
             shown = (f'v{version}' if version else
                      'v0.3.4/0.3.5' if session.packed_tiles else '(older than v0.3.4)')
             print(f'[usb] Calculator program MAC84 {shown}; packed tiles '
-                  f'{"on" if session.packed_tiles else "off"}', flush=True)
+                  f'{"on" if session.packed_tiles else "off"}; {len(ZOOM_MODES)} zoom levels, '
+                  f'starting at {"the whole screen" if ZOOM_MODES[session.zoom] is None else "%dx%d" % ZOOM_MODES[session.zoom]}'
+                  f'{"" if six else "; no mouse acceleration"}', flush=True)
+            if version in COMPATIBLE_CALCULATORS and not six:
+                print(f'[usb] Update available: send calculator/bin/MAC84.8xp (v{CURRENT_CALCULATOR}) from '
+                      f'{Path(__file__).resolve().parents[1]} with TI Connect CE for mouse acceleration, '
+                      'a 1680x1260 zoom level and starting at the whole screen.', flush=True)
             if version not in COMPATIBLE_CALCULATORS:
                 print(f'[usb] WARNING: this bridge is v{BRIDGE_VERSION} but the calculator runs '
                       f'MAC84 {shown}. Send calculator/bin/MAC84.8xp from THIS folder '
@@ -1061,7 +1098,7 @@ def main(argv=None) -> int:
             raise RuntimeError('pyserial missing: pip install pyserial')
         device = DeferredMacInput(session, dry_run=a.mock_image is not None or a.link_test)
         port = select_port(a.port)
-        print(f'Mac84 v{BRIDGE_VERSION} bridge on', port, '| v0.3 USB protocol (+packed tiles) | default zoom 960x720'
+        print(f'Mac84 v{BRIDGE_VERSION} bridge on', port, '| v0.3 USB protocol (+packed tiles) | starts at the whole screen (960x720 with MAC84 before v0.3.8)'
               + (f' | ack window {a.ack_window}' if a.ack_window != 1 else ''), flush=True)
         print(f'Running from {Path(__file__).resolve().parents[1]}', flush=True)
         print('Ctrl+C to stop.', flush=True)

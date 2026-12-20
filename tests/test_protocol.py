@@ -13,6 +13,7 @@ CC = shutil.which('clang') if sys.platform == 'darwin' else shutil.which('gcc')
 GC_FLAG = '-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections'
 from PIL import Image
 from test_bridge import DummyScreen
+from sanitizers import sanitizer_flags
 import mac84_bridge as mb
 
 
@@ -51,7 +52,7 @@ class ProtocolTests(unittest.TestCase):
         here = Path(__file__).parent
         with tempfile.TemporaryDirectory() as tmp:
             binary, dump = Path(tmp)/'peer', Path(tmp)/'pixels'
-            subprocess.run([CC,'-std=c99','-O1','-g','-fsanitize=address,undefined',
+            subprocess.run([CC,'-std=c99','-O1','-g',*sanitizer_flags(CC),
                 '-fno-omit-frame-pointer','-ffunction-sections','-fdata-sections',
                 '-I'+str(here/'host'),str(here/'protocol_peer.c'),GC_FLAG,'-o',str(binary)], check=True)
             source = DummyScreen(Image.new('RGB',(320,240),'red'))

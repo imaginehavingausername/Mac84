@@ -15,7 +15,7 @@ import platform
 import signal
 import time
 import threading
-from mac_accessibility import AccessibilityUI, DirectSwitches, LABELS
+from mac_accessibility import AccessibilityUI, DirectSwitches, LABELS, macos_major
 from settings_commands import run_command, check_cancelled, recovery_commands
 
 STATE_DIR = Path.home() / 'Library' / 'Application Support' / 'Mac84'
@@ -95,12 +95,13 @@ def _restore_switch_entries(backend, entries):
 
 
 def _supports_ui():
-    return platform.system() == 'Darwin' and platform.mac_ver()[0].split('.')[0] == '15'
+    # Sequoia (15): Accessibility > Display. Tahoe (26) and later: > Motion.
+    return platform.system() == 'Darwin' and macos_major() >= 15
 
 
 def _ui_warning(error):
     print('[settings] Accessibility switches could not be verified:', error)
-    print('[settings] On Sequoia: System Settings > Accessibility > Display. '
+    print(f'[settings] System Settings > Accessibility > {"Motion" if macos_major() >= 26 else "Display"}. '
           'Enable Reduce motion and Prefer non-blinking cursor there if needed. '
           'Allow Terminal under Privacy & Security > Accessibility, and Automation > System Events.')
 
@@ -373,7 +374,8 @@ class MacSettings:
             _refresh_clock()
             check_cancelled()
             if _supports_ui():
-                print('[settings] Applying Accessibility > Display switches; USB remains active.', flush=True)
+                print(f'[settings] Applying Accessibility > {"Motion" if macos_major() >= 26 else "Display"} '
+                      'switches; USB remains active.', flush=True)
                 direct = _direct_switches()
                 ui_labels = []
                 for label in LABELS:
@@ -399,7 +401,7 @@ class MacSettings:
                     except Exception as ex:
                         _ui_warning(ex)
             else:
-                print('[settings] Automatic accessibility switches target macOS Sequoia 15.', flush=True)
+                print('[settings] Automatic accessibility switches need macOS Sequoia 15 or later.', flush=True)
             return self
         except BaseException:
             if self.active:

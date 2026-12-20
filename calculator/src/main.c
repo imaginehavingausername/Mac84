@@ -1,9 +1,17 @@
 /*
- * MAC84 v0.3.6 — TI-84 Plus CE native USB desktop viewer.
+ * MAC84 v0.3.8 — TI-84 Plus CE native USB desktop viewer.
  * Mac -> TI: F|n|more\n, followed by T|x|y|P/R|len\n + len binary bytes per tile, E\n.
  * TI -> Mac: V\n requests up to 36 dirty 16x16 tiles.
  * The TI returns A\n after each group of four tiles or the final shorter group.
  * v0.3 grouped-ACK transport; startup uses @M84 / @M84READY.
+ *
+ * v0.3.8 (from Wireless84's MACBLE v1.10/v1.11):
+ *  - Mouse acceleration: a tap moves 1-4 pixels, holding an arrow speeds up.
+ *  - Six zoom levels: 1680x1260 between the whole screen and 960x720.
+ *  - Starts at the whole screen.
+ * The greeting adds "|Z6"; a v0.3.8+ bridge answers "@M84READY|5|Z6|<level>"
+ * with the level it starts at. Any other bridge: the v0.3.7 five levels,
+ * starting at 960x720.
  */
 #include <graphx.h>
 #include <keypadc.h>
@@ -23,23 +31,38 @@
 #define MAX_TILE_PACKET 512
 #define OVERLAY_Y 192
 /* |5 = packed tiles; the version lets the Mac warn about a stale program. */
-#define MAC84_VERSION "0.3.6"
-#define GREETING "@M84|5|" MAC84_VERSION "\n"
+#define MAC84_VERSION "0.3.8"
+/* |Z6 = understands six zoom levels and a start level in the reply. Older
+   bridges read only the first three fields and ignore it. */
+#define GREETING "@M84|5|" MAC84_VERSION "|Z6\n"
 #define OVERLAY_H 48
 
 static srl_device_t srl;
 static uint8_t serial_buffer[512];
 static uint8_t packet[MAX_TILE_PACKET];
 #define KEY_QUEUE 48
-static struct KeyEvent { uint8_t group, bit; bool shifted; } key_queue[KEY_QUEUE];
+static struct KeyEvent { uint8_t group, bit; bool shifted; uint8_t speed; } key_queue[KEY_QUEUE];
 static uint8_t prev_keys[8], event_keys[8];
 static uint8_t queue_head = 0, queue_tail = 0;
 static bool event_shift = false;
+/* v0.3.8 mouse acceleration (as MACBLE v1.11). A held arrow repeats 9 times
+   a second after a short delay; each repeat moves further than the last
+   (accel[], times the zoom level's fine step), up to 16x. Releasing all
+   arrows starts over. */
+#define ARROW_KEYS (kb_Down | kb_Left | kb_Right | kb_Up)
+static const uint8_t accel[14] = {1, 1, 1, 2, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16};
+static uint8_t arrow_repeats = 0;
+static uint8_t event_speed = 1;
+static uint8_t arrow_speed(void) { return accel[arrow_repeats < 13 ? arrow_repeats : 13]; }
 static bool second_latched = false;
 static bool quit_requested = false;
 static bool link_lost = false;
 static bool link_open = false;
+/* 0 = whole screen. Five levels (0-4, start 1 = 960x720) unless the bridge
+   answers "|Z6": then six (0-5) from the level it names (v0.3.8). */
 static uint8_t zoom_level = 1;
+static uint8_t zoom_max = 4;
+static bool six_levels = false;
 static bool next_batch = false;
 static clock_t last_scan, next_repeat;
 static void scan_controls(void);
@@ -233,6 +256,19 @@ static void palette_init(void) {
     }
 }
 
+/* v0.3.8: any "@M84READY..." line. A v0.3.8+ bridge answers our "|Z6" with
+   "@M84READY|5|Z6|<start level 0-5>": six zoom levels, starting at that one
+   (0 = whole screen). Anything else (an older bridge's reply, or the plain
+   READY a bridge sends when it opens the port) leaves the levels as they are. */
+static void note_ready(const char *line) {
+    if (strncmp(line, "@M84READY|5|Z6|", 15) || line[15] < '0' || line[15] > '5' ||
+        (line[16] && line[16] != '|'))
+        return;
+    six_levels = true;
+    zoom_max = 5;
+    zoom_level = (uint8_t)(line[15] - '0');
+}
+
 static void cursor_hide(void) {
     int dx, dy, n = 0;
     if (!cursor_visible) return;
@@ -397,7 +433,7 @@ static bool fetch_frame(void) {
     stage = "waiting for batch header";
     for (i = 0; i < 40; ++i) {
         if (!recv_line(line, sizeof(line), 8)) return false;
-        if (!strncmp(line, "@M84READY", 9)) continue;  /* any version's reply */
+        if (!strncmp(line, "@M84READY", 9)) { note_ready(line); continue; }  /* any version's reply */
         if (line[0] == 'M' && line[1] == '|') {
             /* Mac moved the pointer (zoom around cursor): follow it. */
             char *end;
@@ -476,17 +512,26 @@ static void queue_key(uint8_t g, uint8_t bit, bool shifted) {
     key_queue[queue_tail].group = g;
     key_queue[queue_tail].bit = bit;
     key_queue[queue_tail].shifted = shifted;
+    key_queue[queue_tail].speed = arrow_speed();
     queue_tail = next;
 }
 
 /* Sample keys *during* serial transfers so brief presses are not lost. */
 static void scan_controls(void) {
     uint8_t group, bit, fresh;
-    bool shifted;
+    bool shifted, arrows_were_up;
     clock_t now = clock();
     if (now - last_scan < CLOCKS_PER_SEC / 60) return;
     last_scan = now;
     kb_Scan();
+    arrows_were_up = !(prev_keys[7] & ARROW_KEYS);
+    if (!(kb_Data[7] & ARROW_KEYS)) arrow_repeats = 0;
+    else if (arrows_were_up) {
+        /* First arrow down: repeats start after 0.25 s, so a quick tap is
+           always exactly one fine step. */
+        arrow_repeats = 0;
+        next_repeat = now + CLOCKS_PER_SEC / 4;
+    }
     if ((kb_Data[1] & kb_2nd) && !(prev_keys[1] & kb_2nd))
         second_latched = !second_latched;
     shifted = (kb_Data[1] & kb_2nd) != 0 || second_latched;
@@ -504,8 +549,10 @@ static void scan_controls(void) {
         }
         prev_keys[group] = kb_Data[group];
     }
-    /* Holding the arrows repeats smoothly even while tiles are streaming. */
-    if (now >= next_repeat) {
+    /* Holding the arrows repeats smoothly even while tiles are streaming,
+       a little faster each time (v0.3.8). */
+    if ((kb_Data[7] & ARROW_KEYS) && now >= next_repeat) {
+        if (arrow_repeats < 255) ++arrow_repeats;
         for (bit = 1; bit <= kb_Up; bit <<= 1) {
             if ((kb_Data[7] & bit) && (prev_keys[7] & bit) &&
                 !(fresh & bit)) queue_key(7, bit, shifted);
@@ -521,6 +568,7 @@ static void process_controls(void) {
         memset(event_keys, 0, sizeof(event_keys));
         event_keys[e.group] = e.bit;
         event_shift = e.shifted;
+        event_speed = e.speed;
         if (typing) input_keys();
         else remote_keys();
     }
@@ -721,7 +769,12 @@ static void input_keys(void) {
 static void remote_keys(void) {
     int dx = 0, dy = 0;
     bool pan = shift_held();
-    int step = zoom_level == 0 ? 3 : zoom_level == 1 ? 4 : zoom_level == 2 ? 6 : 8;
+    /* v0.3.8: fine cursor step per zoom level, widest first (v0.3.7 moved
+       {3,4,6,8,8} per press), times the acceleration of a held arrow, at
+       most 40 pixels. The same tables as MACBLE v1.11. */
+    static const uint8_t steps5[5] = {1, 2, 3, 4, 4}, steps6[6] = {1, 2, 2, 3, 4, 4};
+    int step = (six_levels ? steps6[zoom_level] : steps5[zoom_level]) * event_speed;
+    if (step > 40) step = 40;
     if (hotkey(7, kb_Left)) dx = pan ? -60 : -step;
     if (hotkey(7, kb_Right)) dx = pan ? 60 : step;
     if (hotkey(7, kb_Up)) dy = pan ? -48 : -step;
@@ -771,7 +824,7 @@ static void remote_keys(void) {
            where that point now is, so the cursor stays on it. */
         char cmd[24];
         bool in = hotkey(6, kb_Add);
-        if (in && zoom_level < 4) ++zoom_level;
+        if (in && zoom_level < zoom_max) ++zoom_level;
         if (!in && zoom_level > 0) --zoom_level;
         snprintf(cmd, sizeof(cmd), "Z|%c|%d|%d\n", in ? '+' : '-', cursor_x, cursor_y);
         send_line(cmd);
@@ -838,6 +891,7 @@ int main(void) {
             goto wait_for_exit;
         }
         if (recv_line(line, sizeof(line), 2) && !strncmp(line, "@M84READY", 9)) {
+            note_ready(line);
             online = true;
             break;
         }
@@ -850,8 +904,10 @@ int main(void) {
     }
     /* A plain @M84READY may be the bridge's proactive port-open READY, sent
        before it saw our greeting. Repeat the greeting so a v0.3.4 bridge
-       enables packed tiles; an older bridge just logs and ignores it. */
-    if (strcmp(line, "@M84READY|5") && !send_line(GREETING)) {
+       enables packed tiles; an older bridge just logs and ignores it.
+       v0.3.8: any "@M84READY|5..." reply (e.g. "@M84READY|5|Z6|0") already
+       answered the greeting. */
+    if (strncmp(line, "@M84READY|5", 11) && !send_line(GREETING)) {
         show_stop_screen();
         goto cleanup_serial;
     }
